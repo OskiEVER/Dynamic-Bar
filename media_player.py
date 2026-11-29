@@ -8,13 +8,35 @@ Architektura:
   * MediaState      - niezmienny snapshot stanu (utwór, okładka, przyciski, pozycja).
   * MediaController - QObject; w osobnym wątku uruchamia pętlę asyncio, która
                       rozmawia z WinRT (zdarzenia SMTC + lekki polling jako
-                      zabezpieczenie). Do GUI wysyła tylko sygnał state_changed,
-                      więc interfejs nigdy nie czeka na WinRT. Komendy
-                      (poprzedni / play-pause / następny / przewijanie) trafiają
-                      do pętli przez run_coroutine_threadsafe.
-  * MediaPanel      - widżet UI: okładka, tytuł, wykonawca, trzy przyciski
-                      i suwak. Pozycję między próbkami z backendu wylicza lokalnie
+                      zabezpieczenie). Do GUI wysyła tylko sygnały, więc
+                      interfejs nigdy nie czeka na WinRT:
+                        state_changed(MediaState)  - pełny stan odtwarzacza,
+                        playing_changed(bool)      - czy gra muzyka,
+                        eyes_state_changed(str)    - "notes" / "idle" dla oczek
+                                                     (uwzględnia eyes_to_notes).
+                      Komendy (poprzedni / play-pause / następny / przewijanie)
+                      trafiają do pętli przez run_coroutine_threadsafe.
+  * LyricsLoader    - pobiera teksty piosenek w osobnych wątkach (lrclib.net,
+                      awaryjnie lyrics.ovh), z pamięcią podręczną. Używa tylko
+                      biblioteki standardowej (urllib).
+  * LyricsView      - przewijalne pole z tekstem; dla tekstów synchronizowanych
+                      (LRC) podświetla bieżącą linijkę i sam przewija.
+  * MediaPanel      - widżet UI: okładka, tytuł, wykonawca, trzy przyciski,
+                      suwak i pole z tekstem (gdy show_lyrics = true). Pozycję
+                      między próbkami z backendu wylicza lokalnie
                       (QTimer 200 ms, tylko gdy zakładka jest widoczna).
+
+Teksty interfejsu pochodzą z locales.py (język z config.json -> "language").
+
+Układ panelu dopasowuje się do paska o zmiennej szerokości i dynamicznej wysokości:
+  * szerokość - panel przełącza "stopnie" (_TIERS): od pełnego widoku (okładka 120 px)
+    po kompaktowy (mniejsza okładka, czcionki, przyciski), a przy bardzo wąskim pasku
+    okładka znika; tytuł i wykonawca skracają się wielokropkiem, a długie podpowiedzi
+    są zawijane (bez wymuszania szerokości),
+  * wysokość - panel podaje sizeHint() / minimumSizeHint() oraz preferred_height() /
+    minimum_height(); gdy zmienia się jego zawartość, emituje size_hint_changed i
+    wywołuje updateGeometry(). Gdy zabraknie miejsca, chowa pole z tekstem zamiast
+    ucinać okładkę, tytuł czy przyciski.
 
 Wymagane biblioteki (jedna z dwóch opcji):
   pip install winrt-runtime winrt-Windows.Media.Control winrt-Windows.Storage.Streams winrt-Windows.Foundation winrt-Windows.Foundation.Collections
@@ -25,14 +47,21 @@ Wymagane biblioteki (jedna z dwóch opcji):
 from __future__ import annotations
 
 import asyncio
+import bisect
 import importlib
+import json
 import logging
+import re
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -45,14 +74,18 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtWidgets import (
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+import config
+from locales import DEFAULT_LANG, SUPPORTED_LANGS, t
 from widgets import BG_CARD, BG_DEEP, BORDER_SOFT, MAGENTA, MUTED, SKY, TEXT, VIOLET
 
 log = logging.getLogger(__name__)
@@ -79,15 +112,33 @@ for _pkg in ("winrt", "winsdk"):
 
 AVAILABLE = BACKEND is not None
 
-INSTALL_HINT = (
-    "Zainstaluj: pip install winsdk\n"
-    "lub winrt-runtime winrt-Windows.Media.Control winrt-Windows.Storage.Streams "
-    "winrt-Windows.Foundation winrt-Windows.Foundation.Collections"
-)
-
 TICKS_PER_SECOND = 10_000_000  # SMTC liczy pozycję w tickach po 100 ns
 MAX_ART_BYTES = 8 * 1024 * 1024
-COVER_SIZE = 150
+COVER_SIZE = 120  # mniejsza okładka zostawia miejsce na pole z tekstem
+
+
+# --------------------------------------------------------------------------
+# Język / konfiguracja
+# --------------------------------------------------------------------------
+def _current_lang():
+    """Język interfejsu z config.json (pusty / nieznany -> domyślny)."""
+    try:
+        lang = config.get_setting("language", "") or DEFAULT_LANG
+    except Exception:
+        lang = DEFAULT_LANG
+    return lang if lang in SUPPORTED_LANGS else DEFAULT_LANG
+
+
+def _tr(key, lang=None, **kwargs):
+    """Tłumaczenie klucza; `lang` można podać, by nie czytać configu wielokrotnie."""
+    return t(key, lang or _current_lang(), **kwargs)
+
+
+def _lyrics_enabled():
+    try:
+        return bool(config.get_setting("show_lyrics", True))
+    except Exception:
+        return True
 
 
 # --------------------------------------------------------------------------
@@ -159,9 +210,19 @@ def _age_seconds(moment):
 # --------------------------------------------------------------------------
 class MediaController(QObject):
     """Most między SMTC (WinRT) a GUI. Cała komunikacja z WinRT dzieje się w
-    osobnym wątku; GUI dostaje wyłącznie sygnał `state_changed(MediaState)`."""
+    osobnym wątku; GUI dostaje wyłącznie sygnały (patrz opis modułu).
+
+    Podłączenie do głównego paska (animacja oczka <-> nutki), np.:
+        media.eyes_state_changed.connect(eyes_widget.set_mode)   # "notes" / "idle"
+        # albo surowy stan:
+        media.playing_changed.connect(eyes_widget.set_music_playing)
+    Po zmianie ustawienia eyes_to_notes wywołaj media.refresh_eyes_state().
+    """
 
     state_changed = Signal(object)
+    playing_changed = Signal(bool)   # True = muzyka właśnie gra
+    eyes_state_changed = Signal(str)  # "notes" (gra i eyes_to_notes = true) / "idle"
+    backend_failed = Signal()         # nie udało się połączyć z menedżerem SMTC
 
     POLL_ACTIVE = 1.0  # sekundy: pasek rozwinięty i widoczna zakładka
     POLL_IDLE = 3.0    # zdarzenia SMTC i tak budzą pętlę natychmiast
@@ -174,6 +235,9 @@ class MediaController(QObject):
         self._wake = None
         self._running = False
         self._interval = self.POLL_IDLE
+        self._playing = False
+        self._eyes_mode = "idle"
+        self._failed = False
 
         # poniższe pola dotyka wyłącznie wątek asyncio
         self._manager = None
@@ -190,12 +254,26 @@ class MediaController(QObject):
     def available(self):
         return AVAILABLE
 
+    @property
+    def is_playing(self):
+        return self._playing
+
+    @property
+    def eyes_mode(self):
+        return self._eyes_mode
+
+    @property
+    def has_failed(self):
+        """True, gdy WinRT jest zainstalowany, ale menedżer sesji nie wystartował."""
+        return self._failed
+
     def start(self):
         if not AVAILABLE:
             return False
         if self._thread is not None and self._thread.is_alive():
             return True
         self._running = True
+        self._failed = False
         self._thread = threading.Thread(target=self._run, name="MediaController", daemon=True)
         self._thread.start()
         return True
@@ -208,11 +286,16 @@ class MediaController(QObject):
             thread.join(timeout=2.0)
         self._thread = None
         self.last_state = MediaState()
+        self._update_playing(False)
 
     def set_active(self, active):
         """Szybszy polling, gdy zakładka jest widoczna; wolniejszy w tle."""
         self._interval = self.POLL_ACTIVE if active else self.POLL_IDLE
         self._poke()
+
+    def refresh_eyes_state(self):
+        """Ponownie wylicza i emituje stan oczek (np. po zmianie eyes_to_notes)."""
+        self._update_eyes(force=True)
 
     def skip_previous(self):
         self._submit(self._do_previous)
@@ -225,6 +308,24 @@ class MediaController(QObject):
 
     def seek(self, seconds):
         self._submit(lambda: self._do_seek(float(seconds)))
+
+    # ------------------------------------------------------ stan odtwarzania
+    def _update_playing(self, playing):
+        playing = bool(playing)
+        if playing != self._playing:
+            self._playing = playing
+            self.playing_changed.emit(playing)
+        self._update_eyes()
+
+    def _update_eyes(self, force=False):
+        try:
+            allow_notes = bool(config.get_setting("eyes_to_notes", True))
+        except Exception:
+            allow_notes = True
+        mode = "notes" if (self._playing and allow_notes) else "idle"
+        if force or mode != self._eyes_mode:
+            self._eyes_mode = mode
+            self.eyes_state_changed.emit(mode)
 
     # ------------------------------------------------------ wątek asyncio
     def _run(self):
@@ -263,6 +364,11 @@ class MediaController(QObject):
             self._manager = await _Manager.request_async()
         except Exception:
             log.exception("Nie udało się uzyskać menedżera sesji multimediów")
+            self._failed = True
+            try:
+                self.backend_failed.emit()
+            except RuntimeError:  # obiekt Qt już usunięty
+                pass
             return
         self._hook_manager()
         try:
@@ -448,6 +554,7 @@ class MediaController(QObject):
             self._sent = state
             self.last_state = state
             self.state_changed.emit(state)
+            self._update_playing(state.has_session and state.is_playing)
 
     # --- komendy ---
     def _submit(self, factory):
@@ -501,11 +608,289 @@ class MediaController(QObject):
 
 
 # --------------------------------------------------------------------------
+# Teksty piosenek: pobieranie (lrclib.net -> lyrics.ovh), parser LRC, cache
+# --------------------------------------------------------------------------
+LRCLIB_URL = "https://lrclib.net/api"
+LYRICSOVH_URL = "https://api.lyrics.ovh/v1"
+HTTP_TIMEOUT = 8.0  # sekundy na jedno zapytanie
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+USER_AGENT = f"{config.APP_NAME}/{config.APP_VERSION} (media_player; Windows)"
+
+
+@dataclass(frozen=True)
+class LyricsResult:
+    """Wynik wyszukiwania tekstu.
+
+    status: "ok" (jest tekst) / "none" (nie znaleziono) /
+            "instrumental" / "error" (problem z siecią - można ponowić).
+    synced: ((sekundy, linijka), ...) - tylko, gdy źródło dało tekst LRC.
+    """
+
+    status: str
+    plain: str = ""
+    synced: tuple = ()
+    source: str = ""
+
+
+class _NetworkError(Exception):
+    """Brak połączenia, timeout albo błąd serwera (5xx)."""
+
+
+_LRC_TS = re.compile(r"\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]")
+_NOISE_BRACKETS = re.compile(
+    r"\s*[\(\[][^\)\]]*\b(official|video|audio|lyrics?|lyric video|remaster(?:ed)?|"
+    r"visuali[sz]er|hd|hq|4k|live|explicit)\b[^\)\]]*[\)\]]",
+    re.IGNORECASE,
+)
+_NOISE_SUFFIX = re.compile(
+    r"\s+-\s+(?:\d{4}\s+)?(?:remaster(?:ed)?|single version|radio edit|mono|stereo)\b.*$",
+    re.IGNORECASE,
+)
+_OVH_HEADER = re.compile(r"^\s*(Paroles de la chanson|Lyrics for)[^\n]*\n+", re.IGNORECASE)
+
+
+def parse_lrc(text):
+    """Zamienia tekst LRC na posortowaną krotkę (sekundy, linijka).
+
+    Obsługuje wiele znaczników czasu w jednej linijce; puste linijki i
+    znaczniki meta ([ar:...], [ti:...]) są pomijane."""
+    lines = []
+    for raw in (text or "").splitlines():
+        stamps = list(_LRC_TS.finditer(raw))
+        if not stamps:
+            continue
+        content = raw[stamps[-1].end():].strip()
+        if not content:
+            continue
+        for match in stamps:
+            try:
+                seconds = int(match.group(1)) * 60 + float(match.group(2).replace(":", "."))
+            except ValueError:
+                continue
+            lines.append((seconds, content))
+    lines.sort(key=lambda item: item[0])
+    return tuple(lines)
+
+
+def _normalize_track(title, artist):
+    """Czyści tytuł i wykonawcę z typowych dopisków (YouTube, remastery itd.)."""
+    title = (title or "").strip()
+    artist = (artist or "").strip()
+    artist = re.sub(r"\s*-\s*Topic$", "", artist, flags=re.IGNORECASE)
+    artist = re.sub(r"VEVO$", "", artist, flags=re.IGNORECASE).strip()
+    if not artist and " - " in title:  # YouTube: "Wykonawca - Tytuł"
+        artist, title = (part.strip() for part in title.split(" - ", 1))
+    title = _NOISE_BRACKETS.sub("", title)
+    title = _NOISE_SUFFIX.sub("", title).strip()
+    return title, artist
+
+
+def _http_json(url):
+    """GET -> JSON. None dla 4xx / złego JSON-a; _NetworkError dla problemów sieci."""
+    request = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+            raw = response.read(MAX_RESPONSE_BYTES)
+        return json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        if 400 <= exc.code < 500:
+            return None
+        raise _NetworkError(str(exc)) from exc
+    except (urllib.error.URLError, OSError) as exc:
+        raise _NetworkError(str(exc)) from exc
+    except ValueError:
+        return None
+
+
+def _from_lrclib(item):
+    if not isinstance(item, dict):
+        return None
+    if item.get("instrumental"):
+        return LyricsResult("instrumental", source="lrclib.net")
+    synced = parse_lrc(item.get("syncedLyrics") or "")
+    plain = (item.get("plainLyrics") or "").strip()
+    if not plain and synced:
+        plain = "\n".join(line for _ts, line in synced)
+    if synced or plain:
+        return LyricsResult("ok", plain=plain, synced=synced, source="lrclib.net")
+    return None
+
+
+def _pick_best(items, duration):
+    """Z listy wyników wyszukiwania wybiera najlepszy: najpierw z tekstem
+    synchronizowanym, potem o czasie trwania najbliższym odtwarzanemu."""
+    if not isinstance(items, list):
+        return None
+    best, best_score = None, None
+    for item in items:
+        result = _from_lrclib(item)
+        if result is None or result.status != "ok":
+            continue
+        score = 100.0 if result.synced else 0.0
+        try:
+            length = float(item.get("duration") or 0)
+        except (TypeError, ValueError):
+            length = 0.0
+        if duration > 0 and length > 0:
+            score -= min(abs(length - duration), 90.0)
+        if best_score is None or score > best_score:
+            best, best_score = result, score
+    return best
+
+
+def _from_lyricsovh(data):
+    if not isinstance(data, dict):
+        return None
+    text = _OVH_HEADER.sub("", (data.get("lyrics") or "").replace("\r\n", "\n")).strip()
+    if text:
+        return LyricsResult("ok", plain=text, source="lyrics.ovh")
+    return None
+
+
+def fetch_lyrics(title, artist, album="", duration=0.0):
+    """Blokujące: szuka tekstu w lrclib.net, a potem w lyrics.ovh.
+    Wywoływać wyłącznie poza wątkiem GUI (robi LyricsLoader)."""
+    title, artist = _normalize_track(title, artist)
+    if not title:
+        return LyricsResult("none")
+
+    errors = 0
+    answered = False
+
+    def attempt(url, handler):
+        nonlocal errors, answered
+        try:
+            data = _http_json(url)
+        except _NetworkError:
+            errors += 1
+            return None
+        answered = True
+        return handler(data) if data is not None else None
+
+    quote = urllib.parse.quote
+
+    # 1) dokładne dopasowanie (lrclib wymaga wykonawcy i czasu trwania)
+    if artist and duration > 0:
+        params = {"track_name": title, "artist_name": artist, "duration": int(round(duration))}
+        if album:
+            params["album_name"] = album
+        url = f"{LRCLIB_URL}/get?{urllib.parse.urlencode(params, quote_via=quote)}"
+        result = attempt(url, _from_lrclib)
+        if result is not None:
+            return result
+
+    # 2) wyszukiwanie po tytule i wykonawcy
+    params = {"track_name": title}
+    if artist:
+        params["artist_name"] = artist
+    url = f"{LRCLIB_URL}/search?{urllib.parse.urlencode(params, quote_via=quote)}"
+    result = attempt(url, lambda data: _pick_best(data, duration))
+    if result is not None:
+        return result
+
+    # 3) wyszukiwanie swobodne
+    if artist:
+        url = f"{LRCLIB_URL}/search?{urllib.parse.urlencode({'q': f'{artist} {title}'}, quote_via=quote)}"
+        result = attempt(url, lambda data: _pick_best(data, duration))
+        if result is not None:
+            return result
+
+        # 4) awaryjnie lyrics.ovh (tylko zwykły tekst, bez synchronizacji)
+        url = f"{LYRICSOVH_URL}/{quote(artist, safe='')}/{quote(title, safe='')}"
+        result = attempt(url, _from_lyricsovh)
+        if result is not None:
+            return result
+
+    if errors and not answered:
+        return LyricsResult("error")
+    return LyricsResult("none")
+
+
+class LyricsLoader(QObject):
+    """Pobiera teksty w osobnych wątkach (nigdy w GUI) i trzyma cache.
+
+    Sygnał `loaded(key, LyricsResult)` jest emitowany z wątku roboczego;
+    Qt dostarcza go do odbiorców w wątku GUI. Błędy sieci nie trafiają do
+    cache, więc kolejna prośba ponawia pobieranie."""
+
+    loaded = Signal(object, object)
+
+    CACHE_SIZE = 60
+    MAX_PARALLEL = 2
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cache = OrderedDict()
+        self._pending = set()
+        self._lock = threading.Lock()
+        self._slots = threading.Semaphore(self.MAX_PARALLEL)
+
+    def cached(self, key):
+        with self._lock:
+            result = self._cache.get(key)
+            if result is not None:
+                self._cache.move_to_end(key)
+            return result
+
+    def request(self, key, title, artist, album="", duration=0.0):
+        """Zleca pobranie; gdy tekst jest w cache lub już się pobiera - nic nie robi."""
+        with self._lock:
+            if key in self._cache or key in self._pending:
+                return
+            self._pending.add(key)
+        threading.Thread(
+            target=self._work,
+            args=(key, title, artist, album, float(duration)),
+            name="LyricsFetch",
+            daemon=True,
+        ).start()
+
+    def _work(self, key, title, artist, album, duration):
+        try:
+            with self._slots:
+                result = fetch_lyrics(title, artist, album, duration)
+        except Exception:
+            log.debug("Pobieranie tekstu nie powiodło się", exc_info=True)
+            result = LyricsResult("error")
+        with self._lock:
+            self._pending.discard(key)
+            if result.status != "error":
+                self._cache[key] = result
+                while len(self._cache) > self.CACHE_SIZE:
+                    self._cache.popitem(last=False)
+        try:
+            self.loaded.emit(key, result)
+        except RuntimeError:  # obiekt Qt już usunięty (zamykanie aplikacji)
+            pass
+
+
+# --------------------------------------------------------------------------
 # Pomocnicze UI
 # --------------------------------------------------------------------------
 def _qcolor(value, fallback):
     color = QColor(value)
     return color if color.isValid() else QColor(fallback)
+
+
+def _allow_shrink(label):
+    """Etykieta z zawijaniem, która nie wymusza szerokości (bez minimum równego
+    najdłuższemu słowu), a jej wysokość nadal zależy od szerokości."""
+    policy = label.sizePolicy()
+    policy.setHorizontalPolicy(QSizePolicy.Ignored)
+    policy.setHeightForWidth(label.wordWrap())
+    label.setSizePolicy(policy)
+    label.setMinimumWidth(0)
+
+
+_SOFT_BREAK = re.compile(r"([.\-_/])(?=\w)")
+
+
+def _soft_breaks(text):
+    """Dodaje niewidoczne miejsca łamania po . - _ / (np. w nazwach pakietów pip),
+    bo QLabel łamie tekst tylko na spacjach i długi token wypychałby układ."""
+    return _SOFT_BREAK.sub("\\1\u200b", text)
 
 
 def _font(pixel_size, bold=False):
@@ -561,9 +946,13 @@ class ElidedLabel(QLabel):
         self.set_full_text(text)
 
     def set_full_text(self, text):
-        self._full = text
-        self.setToolTip(text)
+        self._full = str(text or "").replace("\n", " ")
+        self.setToolTip(self._full)
         self._refit()
+
+    def setFont(self, font):
+        super().setFont(font)
+        self._refit()  # inna czcionka = inna szerokość tekstu
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -575,22 +964,35 @@ class ElidedLabel(QLabel):
 
 
 class CoverWidget(QWidget):
-    """Zaokrąglona okładka (przycięta do kwadratu) albo gradientowy placeholder."""
+    """Zaokrąglona okładka (przycięta do kwadratu) albo gradientowy placeholder.
+    Rozmiar można zmienić w locie (set_side) - okładka jest wtedy skalowana ponownie."""
 
     def __init__(self, size, parent=None):
         super().__init__(parent)
-        self._size = size
+        self._size = int(size)
+        self._source = None
         self._pixmap = None
-        self.setFixedSize(size, size)
+        self.setFixedSize(self._size, self._size)
+
+    def set_side(self, size):
+        size = int(size)
+        if size != self._size:
+            self._size = size
+            self.setFixedSize(size, size)
+            self._rescale()
 
     def set_pixmap(self, pixmap):
-        """Skaluje raz (przy zmianie utworu), a nie przy każdym repaint."""
-        if pixmap is None or pixmap.isNull():
+        """Skaluje raz (przy zmianie utworu / rozmiaru), a nie przy każdym repaint."""
+        self._source = None if (pixmap is None or pixmap.isNull()) else pixmap
+        self._rescale()
+
+    def _rescale(self):
+        if self._source is None:
             self._pixmap = None
         else:
             ratio = self.devicePixelRatioF()
             target = int(self._size * ratio)
-            scaled = pixmap.scaled(
+            scaled = self._source.scaled(
                 target, target, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
             )
             x = (scaled.width() - target) // 2
@@ -605,8 +1007,9 @@ class CoverWidget(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         rect = QRectF(self.rect())
+        radius = min(16.0, self._size * 0.15)
         path = QPainterPath()
-        path.addRoundedRect(rect, 16, 16)
+        path.addRoundedRect(rect, radius, radius)
         painter.setClipPath(path)
 
         if self._pixmap is not None:
@@ -627,7 +1030,7 @@ class CoverWidget(QWidget):
         painter.setClipping(False)
         painter.setPen(QPen(_qcolor(BORDER_SOFT, "#2B3050"), 1))
         painter.setBrush(Qt.NoBrush)
-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), 16, 16)
+        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
 
 
 class IconButton(QPushButton):
@@ -647,6 +1050,11 @@ class IconButton(QPushButton):
         if kind != self._kind:
             self._kind = kind
             self.update()
+
+    def set_diameter(self, diameter):
+        diameter = int(diameter)
+        if diameter != self.width():
+            self.setFixedSize(diameter, diameter)
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -717,11 +1125,14 @@ class SeekBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(18)
+        self.setMinimumWidth(40)
         self.setMouseTracking(True)
         self._value = 0.0
         self._seekable = False
         self._dragging = False
         self._hover = False
+        self._no_seek_tip = ""
+        self._seek_tip = ""
 
     @property
     def dragging(self):
@@ -735,11 +1146,26 @@ class SeekBar(QWidget):
             self._value = value
             self.update()
 
+    def set_no_seek_tip(self, text):
+        """Podpowiedź (przetłumaczona), gdy aplikacja nie obsługuje przewijania."""
+        self._no_seek_tip = text
+        self._apply_tip()
+
+    def set_seek_tip(self, text):
+        """Podpowiedź (przetłumaczona), gdy przewijanie działa (klucz media_seek)."""
+        self._seek_tip = text
+        self._apply_tip()
+
+    def _apply_tip(self):
+        tip = self._seek_tip if self._seekable else self._no_seek_tip
+        self.setToolTip(tip)
+        self.setAccessibleName(self._seek_tip)
+
     def set_seekable(self, seekable):
         if seekable != self._seekable:
             self._seekable = seekable
             self.setCursor(Qt.PointingHandCursor if seekable else Qt.ArrowCursor)
-            self.setToolTip("" if seekable else "Ta aplikacja nie obsługuje przewijania")
+            self._apply_tip()
             self.update()
 
     def _fraction(self, x):
@@ -811,11 +1237,189 @@ class SeekBar(QWidget):
             painter.drawEllipse(QPointF(margin + fill_width, cy), radius, radius)
 
 
+class LyricsView(QScrollArea):
+    """Przewijalne pole z tekstem piosenki.
+
+    * komunikat (ładowanie / brak tekstu / błąd) - jedna wyśrodkowana etykieta,
+    * zwykły tekst - jedna etykieta, przewijana kółkiem myszy,
+    * tekst synchronizowany - osobna etykieta na linijkę; bieżąca jest
+      podświetlana, a widok sam do niej przewija (po ręcznym przewinięciu
+      automat robi pauzę na MANUAL_PAUSE sekund)."""
+
+    MANUAL_PAUSE = 4.0
+    MIN_HEIGHT = 44         # niżej pole z tekstem jest chowane przez MediaPanel
+    PREFERRED_HEIGHT = 150  # wysokość, o którą panel prosi pasek
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }"
+            f"QScrollBar::handle:vertical {{ background: {BORDER_SOFT}; border-radius: 3px; min-height: 20px; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
+        self.viewport().setStyleSheet("background: transparent;")
+
+        self._body = QWidget()
+        self._body.setStyleSheet("background: transparent;")
+        self._layout = QVBoxLayout(self._body)
+        self._layout.setContentsMargins(2, 2, 8, 2)
+        self._layout.setSpacing(6)
+        self.setWidget(self._body)
+
+        self._labels = []   # QLabel-e linijek (tryb synchronizowany)
+        self._times = []    # czasy linijek, rosnąco
+        self._current = -1
+        self._manual_until = 0.0
+        self.verticalScrollBar().sliderPressed.connect(self._mark_manual)
+        # zmiana szerokości = inne zawijanie linijek = inne położenie bieżącej linijki
+        self.verticalScrollBar().rangeChanged.connect(self._on_range_changed)
+
+    def sizeHint(self):
+        return QSize(240, self.PREFERRED_HEIGHT)
+
+    def minimumSizeHint(self):
+        return QSize(40, self.MIN_HEIGHT)
+
+    def _on_range_changed(self, *_args):
+        if self._current >= 0:
+            QTimer.singleShot(0, self._scroll_to_current)
+
+    @property
+    def is_synced(self):
+        return bool(self._times)
+
+    # ------------------------------------------------------ budowanie treści
+    def _clear(self):
+        while self._layout.count():
+            item = self._layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self._labels = []
+        self._times = []
+        self._current = -1
+        self.verticalScrollBar().setValue(0)
+
+    def _make_label(self, text, color, size=13, align=Qt.AlignLeft | Qt.AlignTop):
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setFont(_font(size))
+        label.setAlignment(align)
+        label.setStyleSheet(f"color: {color}; background: transparent;")
+        _allow_shrink(label)  # długie słowo nie może poszerzyć ani uciąć widoku
+        return label
+
+    def show_message(self, text):
+        self._clear()
+        self._layout.addStretch(1)
+        if text:
+            self._layout.addWidget(
+                self._make_label(text, MUTED, 12, Qt.AlignHCenter | Qt.AlignVCenter)
+            )
+        self._layout.addStretch(1)  # komunikat wyśrodkowany w pionie
+
+    def set_plain(self, text):
+        self._clear()
+        self._layout.addWidget(self._make_label(text, TEXT))
+        self._layout.addStretch(1)
+
+    def set_synced(self, lines):
+        self._clear()
+        for seconds, text in lines:
+            label = self._make_label(text, MUTED)
+            self._layout.addWidget(label)
+            self._labels.append(label)
+            self._times.append(seconds)
+        self._layout.addStretch(1)
+
+    # ------------------------------------------------------ synchronizacja
+    def update_position(self, seconds):
+        """Podświetla linijkę odpowiadającą pozycji utworu (tryb synchronizowany)."""
+        if not self._times:
+            return
+        index = bisect.bisect_right(self._times, seconds + 0.25) - 1
+        if index == self._current:
+            return
+        if 0 <= self._current < len(self._labels):
+            self._style(self._labels[self._current], MUTED)
+        self._current = index
+        if index >= 0:
+            self._style(self._labels[index], TEXT)
+            QTimer.singleShot(0, self._scroll_to_current)
+
+    @staticmethod
+    def _style(label, color):
+        label.setStyleSheet(f"color: {color}; background: transparent;")
+
+    def _scroll_to_current(self):
+        if time.monotonic() < self._manual_until:
+            return
+        if not (0 <= self._current < len(self._labels)):
+            return
+        label = self._labels[self._current]
+        target = label.y() + label.height() // 2 - self.viewport().height() // 2
+        self.verticalScrollBar().setValue(max(0, target))
+
+    def _mark_manual(self):
+        self._manual_until = time.monotonic() + self.MANUAL_PAUSE
+
+    def wheelEvent(self, event):
+        self._mark_manual()
+        super().wheelEvent(event)
+
+
 # --------------------------------------------------------------------------
 # Panel zakładki „Muzyka"
 # --------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _Tier:
+    """Rozmiary elementów panelu dla danego przedziału szerokości."""
+
+    min_width: int   # od tej szerokości panelu stopień obowiązuje
+    cover: int       # bok okładki (0 = okładka ukryta)
+    title_px: int
+    artist_px: int
+    app_px: int
+    side_btn: int    # średnica przycisków prev / next
+    play_btn: int    # średnica przycisku play / pauza
+    ctl_gap: int     # odstęp między przyciskami
+    top_gap: int     # odstęp między okładką a kolumną tekstów
+    time_px: int     # czcionka znaczników czasu
+
+
+_TIERS = (
+    _Tier(440, COVER_SIZE, 18, 13, 10, 38, 46, 14, 16, 11),
+    _Tier(340, 100, 16, 12, 10, 34, 42, 12, 14, 11),
+    _Tier(270, 80, 15, 12, 9, 32, 40, 8, 12, 10),
+    _Tier(230, 64, 14, 11, 9, 28, 36, 6, 10, 10),
+    _Tier(0, 0, 14, 11, 9, 28, 36, 6, 0, 10),  # bardzo wąsko: bez okładki
+)
+
+
 class MediaPanel(QWidget):
-    """Okładka + tytuł + wykonawca + [⏮ ⏯ ⏭] + suwak postępu."""
+    """Okładka + tytuł + wykonawca + [⏮ ⏯ ⏭] + suwak postępu + tekst piosenki.
+
+    Układ (od góry):
+      _top      - okładka | kolumna (aplikacja, tytuł, wykonawca, suwak, przyciski),
+      hint_lbl  - zawijany komunikat (tylko gdy brakuje biblioteki WinRT),
+      lyrics    - pole z tekstem, zajmuje całą pozostałą wysokość.
+
+    Rozmiar: szerokość wybiera stopień z _TIERS; wysokość panelu to wysokość części
+    _top + (opcjonalnie) komunikat + pole z tekstem. sizeHint() / minimumSizeHint()
+    (oraz preferred_height() / minimum_height()) mówią paskowi, ile miejsca trzeba;
+    gdy zawartość zmieni rozmiar, panel emituje size_hint_changed."""
+
+    DEFAULT_WIDTH = 420  # szerokość używana w sizeHint(), gdy panel nie ma jeszcze rozmiaru
+    SQUEEZE_HYSTERESIS = 12
+
+    size_hint_changed = Signal()
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
@@ -823,29 +1427,38 @@ class MediaPanel(QWidget):
         self._state = MediaState()
         self._art_id = -1
         self._hold_until = 0.0  # chwilowe „zamrożenie" pozycji po przewinięciu
+        self._active = False    # zakładka widoczna (teksty pobieramy tylko wtedy)
+        self._backend_failed = bool(getattr(controller, "has_failed", False))
+        self._tier_index = -1
+        self._lyrics_on = False   # czy pole z tekstem jest włączone (ustawienie + WinRT)
+        self._squeezed = False    # pole z tekstem schowane z braku miejsca
+
+        # teksty piosenek
+        self._loader = LyricsLoader(self)
+        self._loader.loaded.connect(self._on_lyrics_loaded)
+        self._lyrics_key = None
+        self._lyrics_status = "idle"  # idle / loading / ok / none / instrumental / error
+        self._lyrics_result = None
 
         self.cover = CoverWidget(COVER_SIZE)
 
         self.app_lbl = ElidedLabel("")
-        self.app_lbl.setFont(_font(10, True))
         self.app_lbl.setStyleSheet(f"color: {SKY}; background: transparent;")
         self.title_lbl = ElidedLabel("")
-        self.title_lbl.setFont(_font(18, True))
         self.title_lbl.setStyleSheet(f"color: {TEXT}; background: transparent;")
         self.artist_lbl = ElidedLabel("")
-        self.artist_lbl.setFont(_font(13))
         self.artist_lbl.setStyleSheet(f"color: {MUTED}; background: transparent;")
+
         self.hint_lbl = QLabel("")
         self.hint_lbl.setWordWrap(True)
         self.hint_lbl.setFont(_font(11))
         self.hint_lbl.setStyleSheet(f"color: {MUTED}; background: transparent;")
+        _allow_shrink(self.hint_lbl)
         self.hint_lbl.setVisible(False)
 
         self.cur_lbl = QLabel("--:--")
         self.tot_lbl = QLabel("--:--")
         for label, align in ((self.cur_lbl, Qt.AlignLeft), (self.tot_lbl, Qt.AlignRight)):
-            label.setFont(_font(11))
-            label.setFixedWidth(46)
             label.setAlignment(align | Qt.AlignVCenter)
             label.setStyleSheet(f"color: {MUTED}; background: transparent;")
         self.seek = SeekBar()
@@ -859,19 +1472,22 @@ class MediaPanel(QWidget):
         self.btn_play.clicked.connect(self._ctl.toggle_play_pause)
         self.btn_next.clicked.connect(self._ctl.skip_next)
 
+        self.lyrics = LyricsView()
+        self.lyrics.setVisible(False)
+
         seek_row = QHBoxLayout()
         seek_row.setSpacing(6)
         seek_row.addWidget(self.cur_lbl)
         seek_row.addWidget(self.seek, 1)
         seek_row.addWidget(self.tot_lbl)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(14)
-        controls.addStretch(1)
-        controls.addWidget(self.btn_prev)
-        controls.addWidget(self.btn_play)
-        controls.addWidget(self.btn_next)
-        controls.addStretch(1)
+        self._controls = QHBoxLayout()
+        self._controls.setSpacing(14)
+        self._controls.addStretch(1)
+        self._controls.addWidget(self.btn_prev)
+        self._controls.addWidget(self.btn_play)
+        self._controls.addWidget(self.btn_next)
+        self._controls.addStretch(1)
 
         column = QVBoxLayout()
         column.setContentsMargins(0, 2, 0, 0)
@@ -879,16 +1495,25 @@ class MediaPanel(QWidget):
         column.addWidget(self.app_lbl)
         column.addWidget(self.title_lbl)
         column.addWidget(self.artist_lbl)
-        column.addWidget(self.hint_lbl)
         column.addStretch(1)
         column.addLayout(seek_row)
-        column.addLayout(controls)
+        column.addLayout(self._controls)
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(16)
-        outer.addWidget(self.cover, 0, Qt.AlignTop)
-        outer.addLayout(column, 1)
+        self._top = QWidget()
+        self._top_layout = QHBoxLayout(self._top)
+        self._top_layout.setContentsMargins(0, 0, 0, 0)
+        self._top_layout.setSpacing(16)
+        self._top_layout.addWidget(self.cover, 0, Qt.AlignTop)
+        self._top_layout.addLayout(column, 1)
+
+        self._outer = QVBoxLayout(self)
+        self._outer.setContentsMargins(0, 0, 0, 0)
+        self._outer.setSpacing(8)
+        self._outer.addWidget(self._top)
+        self._outer.addWidget(self.hint_lbl)
+        self._outer.addWidget(self.lyrics, 1)
+
+        self._apply_tier(0)
 
         # lokalne odświeżanie suwaka między próbkami z backendu
         self._timer = QTimer(self)
@@ -896,23 +1521,142 @@ class MediaPanel(QWidget):
         self._timer.timeout.connect(self._tick)
 
         self._ctl.state_changed.connect(self.set_state)
+        backend_failed = getattr(self._ctl, "backend_failed", None)
+        if backend_failed is not None:
+            backend_failed.connect(self._on_backend_failed)
         self.set_state(self._ctl.last_state)
+
+    # ------------------------------------------------------ rozmiar
+    def _tier_for(self, width):
+        for index, tier in enumerate(_TIERS):
+            if width >= tier.min_width:
+                return index
+        return len(_TIERS) - 1
+
+    def _apply_tier(self, index):
+        """Ustawia rozmiary okładki, czcionek i przycisków dla danej szerokości."""
+        if index == self._tier_index:
+            return
+        self._tier_index = index
+        tier = _TIERS[index]
+
+        self.cover.setVisible(tier.cover > 0)
+        if tier.cover > 0:
+            self.cover.set_side(tier.cover)
+        self._top_layout.setSpacing(tier.top_gap)
+
+        self.app_lbl.setFont(_font(tier.app_px, True))
+        self.title_lbl.setFont(_font(tier.title_px, True))
+        self.artist_lbl.setFont(_font(tier.artist_px))
+
+        self.btn_prev.set_diameter(tier.side_btn)
+        self.btn_next.set_diameter(tier.side_btn)
+        self.btn_play.set_diameter(tier.play_btn)
+        self._controls.setSpacing(tier.ctl_gap)
+
+        time_font = _font(tier.time_px)
+        time_width = QFontMetrics(time_font).horizontalAdvance("0:00:00") + 6  # mieści też godziny
+        for label in (self.cur_lbl, self.tot_lbl):
+            label.setFont(time_font)
+            label.setFixedWidth(time_width)
+
+        self._notify_geometry()
+
+    def _lyrics_height(self, minimum):
+        if not self._lyrics_on:
+            return 0
+        return LyricsView.MIN_HEIGHT if minimum else LyricsView.PREFERRED_HEIGHT
+
+    def _stack_height(self, minimum=False):
+        """Wysokość wszystkich widocznych bloków panelu."""
+        spacing = self._outer.spacing()
+        top = self._top.minimumSizeHint() if minimum else self._top.sizeHint()
+        total = top.height()
+        if not self.hint_lbl.isHidden():
+            width = self.width() if self.width() > 80 else self.DEFAULT_WIDTH
+            total += spacing + self.hint_lbl.heightForWidth(width)
+        lyrics = self._lyrics_height(minimum)
+        if lyrics:
+            total += spacing + lyrics
+        return total
+
+    def preferred_height(self):
+        """Wysokość, jakiej panel potrzebuje, żeby pokazać wszystko wygodnie."""
+        return self._stack_height(minimum=False)
+
+    def minimum_height(self):
+        """Najmniejsza wysokość, przy której nic nie jest ucięte."""
+        return self._stack_height(minimum=True)
+
+    def sizeHint(self):
+        return QSize(self.DEFAULT_WIDTH, self.preferred_height())
+
+    def minimumSizeHint(self):
+        return QSize(self._top.minimumSizeHint().width(), self.minimum_height())
+
+    def _notify_geometry(self):
+        self.updateGeometry()
+        self.size_hint_changed.emit()
+
+    def _update_squeeze(self):
+        """Chowa pole z tekstem, gdy panel jest za niski, by je pokazać (zamiast
+        ucinać okładkę / przyciski). Histereza zapobiega miganiu na granicy."""
+        if not self._lyrics_on:
+            squeezed = False
+        elif not self.isVisible():
+            squeezed = self._squeezed  # nie decydujemy, gdy panel nie ma jeszcze rozmiaru
+        else:
+            need = self.minimum_height()
+            if self._squeezed:
+                need += self.SQUEEZE_HYSTERESIS
+            squeezed = self.height() < need
+        self._squeezed = squeezed
+        self.lyrics.setVisible(self._lyrics_on and not squeezed)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_tier(self._tier_for(event.size().width()))
+        self._update_squeeze()
+        if not self.hint_lbl.isHidden():
+            self._notify_geometry()  # zawinięty komunikat zmienia wysokość wraz z szerokością
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._update_squeeze()
 
     # ------------------------------------------------------ cykl życia
     def activate(self):
+        self._active = True
         self._ctl.set_active(True)
         self._timer.start()
+        # po błędzie sieci spróbuj ponownie przy każdym otwarciu zakładki
+        if self._lyrics_status == "error":
+            self._lyrics_key = None
+        self.retranslate()
         self._tick()
 
     def deactivate(self):
+        self._active = False
         self._ctl.set_active(False)
         self._timer.stop()
+
+    def retranslate(self):
+        """Odświeża napisy po zmianie języka i stan pola z tekstem po zmianie
+        show_lyrics. Wywoływane przy aktywacji zakładki; można też ręcznie."""
+        self._apply_texts()
+        self._sync_lyrics()
+        if self._lyrics_status != "ok":
+            self._render_lyrics()
 
     def mousePressEvent(self, event):
         # kliknięcie w tło panelu nie powinno przypinać / odpinać paska
         event.accept()
 
     # ------------------------------------------------------ stan
+    def _on_backend_failed(self):
+        self._backend_failed = True
+        self._apply_texts()
+
     def set_state(self, state):
         if time.monotonic() < self._hold_until and state.art_id == self._state.art_id:
             # tuż po przewinięciu zachowaj naszą (optymistyczną) pozycję
@@ -920,6 +1664,8 @@ class MediaPanel(QWidget):
                 state, position=self._state.position, sampled_at=self._state.sampled_at
             )
         self._state = state
+        if state.has_session:
+            self._backend_failed = False
 
         if state.art_id != self._art_id:
             self._art_id = state.art_id
@@ -929,29 +1675,59 @@ class MediaPanel(QWidget):
             else:
                 self.cover.set_pixmap(None)
 
-        if not AVAILABLE:
-            self.app_lbl.set_full_text("")
-            self.title_lbl.set_full_text("Brak biblioteki WinRT")
-            self.artist_lbl.set_full_text("")
-            self.hint_lbl.setText(INSTALL_HINT)
-            self.hint_lbl.setVisible(True)
-        elif state.has_session:
-            self.hint_lbl.setVisible(False)
-            self.app_lbl.set_full_text(app_name(state.app_id).upper())
-            self.title_lbl.set_full_text(state.title or "Nieznany utwór")
-            self.artist_lbl.set_full_text(state.artist or state.album)
-        else:
-            self.hint_lbl.setVisible(False)
-            self.app_lbl.set_full_text("")
-            self.title_lbl.set_full_text("Nic nie jest odtwarzane")
-            self.artist_lbl.set_full_text("Uruchom Spotify, YouTube lub VLC")
-
+        self._apply_texts()
         self.btn_prev.setEnabled(state.can_prev)
         self.btn_next.setEnabled(state.can_next)
         self.btn_play.setEnabled(state.can_play_pause)
         self.btn_play.set_kind("pause" if state.is_playing else "play")
         self.seek.set_seekable(state.can_seek)
+        self._sync_lyrics()
         self._tick()
+
+    def _set_hint(self, text):
+        """Pokazuje / chowa zawijany komunikat pod górną częścią panelu."""
+        text = text or ""
+        visible = bool(text)
+        if self.hint_lbl.text() != text or self.hint_lbl.isHidden() == visible:
+            self.hint_lbl.setText(text)
+            self.hint_lbl.setVisible(visible)
+            self._notify_geometry()
+
+    def _apply_texts(self):
+        """Wszystkie napisy zależne od języka i stanu (tytuł, podpowiedzi...).
+        Język czytamy raz, a nie przy każdym kluczu."""
+        lang = _current_lang()
+        state = self._state
+        if not AVAILABLE:
+            self.app_lbl.set_full_text("")
+            self.title_lbl.set_full_text(_tr("media_lib_missing", lang))
+            self.artist_lbl.set_full_text("")
+            self._set_hint(_soft_breaks(_tr("media_install_hint", lang)))
+        elif state.has_session:
+            self._set_hint("")
+            self.app_lbl.set_full_text(app_name(state.app_id).upper())
+            self.title_lbl.set_full_text(state.title or _tr("media_unknown_title", lang))
+            self.artist_lbl.set_full_text(
+                state.artist or state.album or _tr("media_unknown_artist", lang)
+            )
+        elif self._backend_failed:
+            self._set_hint("")
+            self.app_lbl.set_full_text("")
+            self.title_lbl.set_full_text(_tr("media_unavailable", lang))
+            self.artist_lbl.set_full_text(_tr("media_start_hint", lang))
+        else:
+            self._set_hint("")
+            self.app_lbl.set_full_text("")
+            self.title_lbl.set_full_text(_tr("media_no_playing", lang))
+            self.artist_lbl.set_full_text(_tr("media_start_hint", lang))
+
+        self.btn_prev.setToolTip(_tr("media_previous", lang))
+        self.btn_next.setToolTip(_tr("media_next", lang))
+        self.btn_play.setToolTip(
+            _tr("media_pause", lang) if state.is_playing else _tr("media_play", lang)
+        )
+        self.seek.set_seek_tip(_tr("media_seek", lang))
+        self.seek.set_no_seek_tip(_tr("media_no_seek", lang))
 
     def _tick(self):
         if self.seek.dragging:
@@ -967,6 +1743,71 @@ class MediaPanel(QWidget):
         self.seek.set_value(position / duration if duration > 0 else 0.0)
         self.cur_lbl.setText(format_time(position))
         self.tot_lbl.setText(format_time(duration) if duration > 0 else "--:--")
+        if self._lyrics_status == "ok" and self.lyrics.is_synced:
+            self.lyrics.update_position(position)
+
+    # ------------------------------------------------------ teksty piosenek
+    def _sync_lyrics(self):
+        """Dba o to, żeby pole z tekstem pasowało do bieżącego utworu i do
+        ustawienia show_lyrics (czytanego z config.json przy każdym wywołaniu)."""
+        enabled = _lyrics_enabled()
+        wanted = bool(enabled and AVAILABLE)
+        if wanted != self._lyrics_on:
+            self._lyrics_on = wanted
+            self._notify_geometry()  # pole z tekstem zmienia wysokość panelu
+        self._update_squeeze()
+        state = self._state
+
+        if not enabled or not AVAILABLE or not state.has_session or not state.title:
+            if self._lyrics_key is not None or self._lyrics_status != "idle":
+                self._lyrics_key = None
+                self._set_lyrics("idle")
+            return
+        if not self._active:
+            return  # teksty pobieramy dopiero, gdy zakładka jest widoczna
+
+        key = (state.title.strip().lower(), state.artist.strip().lower())
+        if key == self._lyrics_key:
+            return
+        self._lyrics_key = key
+
+        cached = self._loader.cached(key)
+        if cached is not None:
+            self._set_lyrics(cached.status, cached)
+            return
+        self._set_lyrics("loading")
+        self._loader.request(key, state.title, state.artist, state.album, state.duration)
+
+    def _on_lyrics_loaded(self, key, result):
+        if key != self._lyrics_key:
+            return  # w międzyczasie zmienił się utwór
+        self._set_lyrics(result.status, result)
+        self._tick()
+
+    def _set_lyrics(self, status, result=None):
+        self._lyrics_status = status
+        self._lyrics_result = result
+        self._render_lyrics()
+
+    def _render_lyrics(self):
+        status = self._lyrics_status
+        result = self._lyrics_result
+        lang = _current_lang()
+        if status == "ok" and result is not None:
+            if result.synced:
+                self.lyrics.set_synced(result.synced)
+            else:
+                self.lyrics.set_plain(result.plain)
+        elif status == "loading":
+            self.lyrics.show_message(_tr("live_texts_loading", lang))
+        elif status == "none":
+            self.lyrics.show_message(_tr("live_texts_not_found", lang))
+        elif status == "instrumental":
+            self.lyrics.show_message(_tr("live_texts_instrumental", lang))
+        elif status == "error":
+            self.lyrics.show_message(_tr("live_texts_error", lang))
+        else:
+            self.lyrics.show_message("")
 
     # ------------------------------------------------------ suwak
     def _on_drag(self, fraction):

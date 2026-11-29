@@ -1,29 +1,54 @@
-# DynamicBar - zależności (Windows 10/11, Python 3.12 x64 zalecany; winrt wspiera 3.9-3.13)
-# Instalacja:  pip install -r requirements.txt
+# DynamicBar - zależności (Windows 10/11 x64)
+# Python: 3.12 x64 zalecany; dla 3.10-3.14 wszystkie pakiety mają wersje
+# instalacyjne dla Windows x64 (sprawdzone 29.11.2026).
+# Instalacja:  python -m pip install -r requirements.txt
+# Budowanie:   python -m PyInstaller build.spec --noconfirm --clean
 
+# --- interfejs ---
 PySide6>=6.6,<7
 
-# strefy czasowe (zoneinfo w Windows nie ma własnej bazy)
+# --- strefy czasowe (zoneinfo w Windows nie ma własnej bazy) ---
 tzdata
 
-# sys_controls.py
+# --- dźwięk, mikser, jasność (sys_controls.py) ---
 pycaw>=20230407
 comtypes>=1.2
 screen-brightness-control>=0.20
 wmi
-pywin32
+pywin32>=306
 
-# media_player.py, sys_controls.py, system_monitor.py (WinRT) - NIE mieszaj z "winsdk"
-winrt-runtime>=2.0
-winrt-Windows.Foundation>=2.0
-winrt-Windows.Foundation.Collections>=2.0
-winrt-Windows.Media.Control>=2.0
-winrt-Windows.Storage.Streams>=2.0
-winrt-Windows.Devices.Radios>=2.0
-winrt-Windows.UI.Notifications>=2.0
-winrt-Windows.UI.Notifications.Management>=2.0
+# --- monitoring zasobów (RAM / CPU / procesy, GPU) ---
+# psutil jest też wymagany przez pycaw (nazwy procesów w mikserze).
+psutil>=5.9
+# GPU NVIDIA: dostarcza moduł "pynvml" (nvml.dll pochodzi ze sterownika).
+# (game_monitor.py go nie używa - tam GPU czytane jest z liczników Windows PDH)
+# NIE instaluj obok starego pakietu "pynvml".
+nvidia-ml-py>=12
 
-# budowanie
+# --- WinRT: media, radia, powiadomienia ---
+# Każda przestrzeń nazw to osobny pakiet. Jeśli w działającym programie pojawi się
+# "No module named 'winrt.windows.xxx'", dopisz tu odpowiedni pakiet (np.
+# winrt-Windows.Media dla playback_type) - build.spec dołączy go automatycznie.
+# Wszystkie pakiety winrt-* muszą być z tej samej linii. Celowo "<4":
+# wydanie 4.x ma zmiany łamiące zgodność (m.in. inne pakowanie, Python >= 3.11).
+# NIE mieszaj z "winsdk".
+winrt-runtime>=3.2.1,<4
+winrt-Windows.Foundation>=3.2.1,<4
+winrt-Windows.Foundation.Collections>=3.2.1,<4
+winrt-Windows.Media.Control>=3.2.1,<4
+winrt-Windows.Storage.Streams>=3.2.1,<4
+winrt-Windows.Devices.Radios>=3.2.1,<4
+winrt-Windows.UI.Notifications>=3.2.1,<4
+winrt-Windows.UI.Notifications.Management>=3.2.1,<4
+# nazwa i ikona aplikacji, która wysłała powiadomienie (notification.app_info)
+winrt-Windows.ApplicationModel>=3.2.1,<4
+
+# --- poza pip (opcjonalne) ---
+# FPS w trybie gamingowym: RivaTuner Statistics Server (MSI Afterburner) albo
+# konsolowy PresentMon-*-x64.exe obok build.spec lub w folderze tools\.
+
+# --- budowanie ---
 pyinstaller>=6.3
 
-# Uwaga: "requests" nie jest używany - cały kod korzysta z urllib (biblioteka standardowa).
+# Uwaga: "requests" nie jest na liście - sprawdzanie aktualizacji korzysta
+# z urllib (biblioteka standardowa).

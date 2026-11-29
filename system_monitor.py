@@ -14,15 +14,30 @@ Wykrywane zdarzenia:
   * Powiadomienia  - WinRT UserNotificationListener; gdy dostęp jest niedostępny
                      (typowo dla niespakietowanej aplikacji Python), bezpieczny
                      fallback: odczyt kopii bazy wpndatabase.db centrum powiadomień.
+                     Zgłaszane osobnym sygnałem notification(app, text, icon_png, show_alert):
+                     nazwa aplikacji, pełna treść, (gdy się uda odczytać z
+                     UserNotificationListener) ikona aplikacji jako bajty obrazu oraz
+                     flaga, czy pokazać je także jako alert na pasku. WSZYSTKIE nowe
+                     powiadomienia są zgłaszane (trafiają do historii w zakładce
+                     „Powiadomienia"); alert (show_alert=True) dostają tylko pierwsze
+                     MAX_NOTIFICATIONS_PER_POLL z jednego odczytu, a o reszcie informuje
+                     sygnał notification_overflow(tytuł, komunikat).
+                     Przycinanie treści do 2 linijek robi widok (main.py).
 
 Opcjonalne pakiety (bez nich działa USB, klawisze, tryb samolotowy i połączenie
 Wi-Fi, a Bluetooth/radio Wi-Fi/UserNotificationListener są pomijane):
 
     pip install winrt-runtime winrt-Windows.Foundation winrt-Windows.Foundation.Collections ^
                 winrt-Windows.Devices.Radios winrt-Windows.UI.Notifications ^
-                winrt-Windows.UI.Notifications.Management
+                winrt-Windows.UI.Notifications.Management ^
+                winrt-Windows.Storage.Streams
 
-Kind zdarzenia: "usb" | "wifi" | "bluetooth" | "airplane" | "key" | "notification".
+Kind zdarzenia sygnału alert: "usb" | "wifi" | "bluetooth" | "airplane" | "key".
+Powiadomienia systemowe idą osobnym sygnałem notification(app, text, icon_png, show_alert).
+
+Wszystkie teksty alertów pochodzą z locales.t(...). Język ustawia się w
+konstruktorze (SystemMonitor(lang="en")) lub w trakcie działania przez
+set_language("en") / configure(lang="en").
 """
 
 import asyncio
@@ -41,6 +56,8 @@ from ctypes import wintypes
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
+
+from locales import DEFAULT_LANG, t
 
 log = logging.getLogger("DynamicBar.monitor")
 
@@ -68,6 +85,9 @@ NOTIFICATIONS_EVERY = 1.5    # s
 USB_DEDUPE_S = 1.5
 AIRPLANE_SUPPRESS_S = 4.0    # tryb samolotowy przełącza radia - nie dubluj alertów
 MAX_NOTIFICATIONS_PER_POLL = 2
+NOTIFICATION_TEXT_MAX = 400  # dłuższa treść jest ucinana już tutaj (i tak widać 2 linijki)
+APP_ICON_PIXELS = 48         # rozmiar logo aplikacji pobieranego z powiadomienia
+APP_ICON_MAX_BYTES = 512 * 1024
 
 
 # --------------------------------------------------------------------------
@@ -245,10 +265,10 @@ class _UsbWindow:
         _user32.UnregisterClassW(self.CLASS_NAME, self._hinst)
 
 
-def _usb_friendly_name(path):
+def _usb_friendly_name(path, lang=DEFAULT_LANG):
     """Nazwa urządzenia USB z rejestru (wpis zostaje po odłączeniu) albo VID:PID."""
     match = re.search(r"VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})", path)
-    fallback = "USB %s:%s" % match.groups() if match else "urządzenie USB"
+    fallback = "USB %s:%s" % match.groups() if match else t("notif_usb_unknown_device", lang)
     parts = path.split("#")
     if len(parts) < 3:
         return fallback
@@ -323,7 +343,8 @@ class _ToastDbReader:
     wpndatabase.db (kopiowanej do katalogu tymczasowego, bo plik jest używany
     przez system). To nieudokumentowany format - traktuj jako fallback."""
 
-    def __init__(self):
+    def __init__(self, lang=DEFAULT_LANG):
+        self.lang = lang
         base = os.environ.get("LOCALAPPDATA")
         self.path = (
             Path(base) / "Microsoft" / "Windows" / "Notifications" / "wpndatabase.db"
@@ -385,9 +406,8 @@ class _ToastDbReader:
             log.debug("Odczyt wpndatabase.db nie powiódł się: %s", exc)
         return results
 
-    @staticmethod
-    def _parse(primary, payload):
-        app = "Powiadomienie"
+    def _parse(self, primary, payload):
+        app = t("notif_default_app", self.lang)
         if primary:
             name = str(primary).split("!")[0].split("_")[0].split(".")[-1]
             if name:
@@ -399,7 +419,7 @@ class _ToastDbReader:
         except (ET.ParseError, TypeError):
             return app, ""
         texts = [(el.text or "").strip() for el in root.iter("text")]
-        return app, " — ".join(t for t in texts if t)
+        return app, " — ".join(text for text in texts if text)
 
 
 # --------------------------------------------------------------------------
@@ -415,9 +435,16 @@ class SystemMonitor(QThread):
     """
 
     alert = Signal(str, str, str)
+    # powiadomienie systemowe: (nazwa aplikacji, treść, ikona jako bajty PNG albo b"",
+    # czy pokazać je jako alert na pasku). Każde nowe powiadomienie jest zgłaszane -
+    # także te ponad limit alertów na jeden odczyt (show_alert=False): trafiają do historii.
+    notification = Signal(str, str, bytes, bool)
+    # zbiorcza informacja „+N nowych powiadomień" (tytuł, komunikat) - tylko jako alert
+    notification_overflow = Signal(str, str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, lang=DEFAULT_LANG):
         super().__init__(parent)
+        self.lang = lang
         self.opt_usb = True
         self.opt_network = True
         self.opt_keys = True
@@ -440,9 +467,21 @@ class SystemMonitor(QThread):
         self._listener = None
         self._db_reader = None
         self._seen_ids = set()
+        self._icon_cache = {}  # nazwa aplikacji -> bajty ikony (b"" = brak)
 
     # ------------------------------------------------------------ API
-    def configure(self, usb=True, network=True, keys=True, notifications=True):
+    def set_language(self, lang):
+        """Zmienia język kolejnych alertów (można wołać z wątku GUI w trakcie pracy)."""
+        self.lang = lang
+        if self._db_reader is not None:
+            self._db_reader.lang = lang
+
+    def _t(self, key, **kwargs):
+        return t(key, self.lang, **kwargs)
+
+    def configure(self, usb=True, network=True, keys=True, notifications=True, lang=None):
+        if lang is not None:
+            self.set_language(lang)
         if keys and not self.opt_keys:
             self._keys_primed = False
         if network and not self.opt_network:
@@ -450,6 +489,7 @@ class SystemMonitor(QThread):
         if notifications and not self.opt_notifications:
             self._notif_primed = False
             self._seen_ids = set()
+            self._icon_cache = {}
             self._db_reader = None
         self.opt_usb = bool(usb)
         self.opt_network = bool(network)
@@ -517,12 +557,13 @@ class SystemMonitor(QThread):
             if now - self._usb_seen.get(key, 0.0) < USB_DEDUPE_S:
                 continue
             self._usb_seen[key] = now
-            name = _usb_friendly_name(path)
+            name = _usb_friendly_name(path, self.lang)
             if "root hub" in name.lower():
                 continue
-            self._emit("usb", "USB", ("Podłączono: " if arrival else "Odłączono: ") + name)
+            message_key = "notif_usb_connected_named" if arrival else "notif_usb_disconnected_named"
+            self._emit("usb", self._t("notif_usb_title"), self._t(message_key, name=name))
         if len(self._usb_seen) > 64:
-            self._usb_seen = {k: t for k, t in self._usb_seen.items() if now - t < 5.0}
+            self._usb_seen = {k: ts for k, ts in self._usb_seen.items() if now - ts < 5.0}
 
     # ------------------------------------------------------------ klawisze
     def _poll_keys(self):
@@ -533,10 +574,18 @@ class SystemMonitor(QThread):
             return
         if caps != self._caps:
             self._caps = caps
-            self._emit("key", "Klawiatura", "CAPS LOCK: " + ("WŁĄCZONY" if caps else "WYŁĄCZONY"))
+            self._emit(
+                "key",
+                self._t("notif_keyboard_title"),
+                self._t("notif_caps_on" if caps else "notif_caps_off"),
+            )
         if num != self._num:
             self._num = num
-            self._emit("key", "Klawiatura", "NUM LOCK: " + ("WŁĄCZONY" if num else "WYŁĄCZONY"))
+            self._emit(
+                "key",
+                self._t("notif_keyboard_title"),
+                self._t("notif_num_on" if num else "notif_num_off"),
+            )
 
     # ------------------------------------------------------------ sieć / radia
     def _read_radios(self):
@@ -592,7 +641,9 @@ class SystemMonitor(QThread):
         if state["airplane"] is not None and previous.get("airplane") not in (None, state["airplane"]):
             self._suppress_until = now + AIRPLANE_SUPPRESS_S
             self._emit(
-                "airplane", "Tryb samolotowy", "WŁĄCZONY" if state["airplane"] else "WYŁĄCZONY"
+                "airplane",
+                self._t("sys_airplane"),
+                self._t("notif_airplane_on" if state["airplane"] else "notif_airplane_off"),
             )
             return
 
@@ -601,15 +652,19 @@ class SystemMonitor(QThread):
 
         if previous.get("wifi") != state["wifi"]:
             if state["wifi"] == "off":
-                message = "Radio WYŁĄCZONE"
+                message = self._t("notif_wifi_off")
             elif state["wifi"].startswith("connected:"):
-                message = "POŁĄCZONO z " + state["wifi"].split(":", 1)[1]
+                message = self._t("notif_wifi_connected", name=state["wifi"].split(":", 1)[1])
             else:
-                message = "ROZŁĄCZONO"
-            self._emit("wifi", "Wi-Fi", message)
+                message = self._t("notif_wifi_disconnected")
+            self._emit("wifi", self._t("sys_wifi"), message)
 
         if state["bt"] is not None and previous.get("bt") not in (None, state["bt"]):
-            self._emit("bluetooth", "Bluetooth", "WŁĄCZONY" if state["bt"] else "WYŁĄCZONY")
+            self._emit(
+                "bluetooth",
+                self._t("sys_bluetooth"),
+                self._t("notif_bt_on" if state["bt"] else "notif_bt_off"),
+            )
 
     # ------------------------------------------------------------ powiadomienia
     def _init_notifications(self):
@@ -633,7 +688,7 @@ class SystemMonitor(QThread):
             log.info("UserNotificationListener nie działa (%s) - używam fallbacku.", exc)
 
         self._listener = None
-        reader = _ToastDbReader()
+        reader = _ToastDbReader(self.lang)
         if reader.available():
             self._db_reader = reader
             log.info("Powiadomienia: fallback wpndatabase.db.")
@@ -655,18 +710,66 @@ class SystemMonitor(QThread):
         if self._listener is not None:
             items = self._collect_listener(seed=False)
         elif self._db_reader is not None:
-            items = self._db_reader.poll()
+            # fallback z bazy nie ma ikon aplikacji
+            items = [(app, text, b"") for app, text in self._db_reader.poll()]
         else:
             return
 
-        for app, text in items[:MAX_NOTIFICATIONS_PER_POLL]:
-            self._emit("notification", app, text)
+        for index, (app, text, icon) in enumerate(items):
+            self.notification.emit(
+                app, self._clean_text(text), icon, index < MAX_NOTIFICATIONS_PER_POLL
+            )
         extra = len(items) - MAX_NOTIFICATIONS_PER_POLL
         if extra > 0:
-            self._emit("notification", "Powiadomienia", "+%d nowych powiadomień" % extra)
+            self.notification_overflow.emit(
+                self._t("notif_group_title"),
+                self._t("notif_more_count", count=extra),
+            )
+
+    @staticmethod
+    def _clean_text(text):
+        """Zwija białe znaki (także nowe linie) i ucina bardzo długą treść."""
+        text = " ".join(str(text).split())
+        if len(text) > NOTIFICATION_TEXT_MAX:
+            text = text[:NOTIFICATION_TEXT_MAX].rstrip()
+        return text
+
+    def _app_icon(self, notification, app):
+        """Ikona aplikacji (bajty obrazu) z cache; b"" gdy nie da się jej odczytać."""
+        if app not in self._icon_cache:
+            self._icon_cache[app] = self._read_app_icon(notification)
+        return self._icon_cache[app]
+
+    def _read_app_icon(self, notification):
+        """Logo aplikacji z AppDisplayInfo.get_logo() jako bajty obrazu (PNG/ICO...).
+        Każdy błąd (brak pakietu, brak logo) kończy się b"" - widok pokaże wtedy
+        domyślną ikonę dzwonka."""
+        try:
+            from winrt.windows.foundation import Size
+            from winrt.windows.storage.streams import DataReader
+        except ImportError:
+            return b""
+        try:
+            logo = notification.app_info.display_info.get_logo(
+                Size(APP_ICON_PIXELS, APP_ICON_PIXELS)
+            )
+            stream = self._radio_loop.run_until_complete(_await(logo.open_read_async()))
+            size = int(stream.size)
+            if size <= 0 or size > APP_ICON_MAX_BYTES:
+                stream.close()
+                return b""
+            reader = DataReader(stream.get_input_stream_at(0))
+            self._radio_loop.run_until_complete(_await(reader.load_async(size)))
+            buffer = bytearray(size)
+            reader.read_bytes(buffer)
+            stream.close()
+            return bytes(buffer)
+        except Exception as exc:
+            log.debug("Odczyt ikony aplikacji nie powiódł się: %s", exc)
+            return b""
 
     def _collect_listener(self, seed):
-        """Nowe toasty z UserNotificationListener jako lista (aplikacja, tekst)."""
+        """Nowe toasty z UserNotificationListener jako lista (aplikacja, tekst, ikona)."""
         from winrt.windows.ui.notifications import NotificationKinds
 
         try:
@@ -678,19 +781,28 @@ class SystemMonitor(QThread):
             return []
 
         current_ids = set()
-        items = []
+        items = []  # (czas utworzenia albo None, (aplikacja, tekst, ikona))
         for notification in notifications:
             nid = notification.id
             current_ids.add(nid)
             if seed or nid in self._seen_ids:
                 continue
             try:
-                app = notification.app_info.display_info.display_name or "Powiadomienie"
+                app = notification.app_info.display_info.display_name or self._t("notif_default_app")
                 binding = notification.notification.visual.get_binding("ToastGeneric")
                 texts = [el.text for el in binding.get_text_elements() if el.text]
             except Exception:
                 continue
             if texts:
-                items.append((app, " — ".join(texts)))
+                try:
+                    created = notification.creation_time
+                except Exception:
+                    created = None
+                items.append((created, (app, " — ".join(texts), self._app_icon(notification, app))))
         self._seen_ids = current_ids
-        return items
+        # od najstarszego do najnowszego, żeby historia w pasku miała poprawną kolejność
+        try:
+            items.sort(key=lambda pair: pair[0])
+        except TypeError:
+            pass  # brak / niespójne czasy - zostaje kolejność z systemu
+        return [item for _created, item in items]
